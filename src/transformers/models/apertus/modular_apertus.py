@@ -17,9 +17,12 @@ from collections.abc import Callable
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
-
+from transformers import SiglipVisionConfig, PretrainedConfig
+from transformers.models.siglip import SiglipVisionModel
+from transformers.utils import auto_docstring
 from ...activations import ACT2CLS
 from ...cache_utils import Cache
+from ...generation import GenerationMixin
 from ...configuration_utils import PreTrainedConfig
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -112,6 +115,64 @@ class ApertusConfig(PreTrainedConfig):
                 "high_freq_factor": 4.0,
             }
         super().__post_init__(**kwargs)
+
+
+
+
+
+
+# ── 2. Composite VLM config ────────────────────────────────────────────────
+@strict
+class ApertusVLMConfig(PretrainedConfig):
+    """
+    Config for ApertusForConditionalGeneration.
+
+    Composes:
+      • ApertusConfig          – the causal LLM backbone
+      • SiglipVisionConfig     – google/siglip-so400m-patch14-224
+
+    The existing ApertusConfig / ApertusModel are untouched.
+    """
+    model_type = "apertus_vlm"          # different model_type → no registry clash
+
+    def __init__(
+        self,
+        text_config: dict | None = None,
+        vision_config: dict | None = None,
+        projector_hidden_act: str = "gelu",
+        image_token_index: int = 131073,   # <image> token id in the LLM vocab
+        **kwargs,
+    ):
+        # ── text (LLM) sub-config ──────────────────────────────────────────
+        if text_config is None:
+            text_config = {}
+        self.text_config = ApertusConfig(**text_config)
+
+        # ── vision sub-config ──────────────────────────────────────────────
+        if vision_config is None:
+            # matches google/siglip-so400m-patch14-224
+            vision_config = {
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "model_type": "siglip_vision_model",
+                "num_attention_heads": 16,
+                "num_hidden_layers": 27,
+                "patch_size": 14,
+            }
+        self.vision_config = SiglipVisionConfig(**vision_config)
+
+        # ── projector / adapter params ─────────────────────────────────────
+        self.projector_hidden_act = projector_hidden_act
+        self.image_token_index = image_token_index
+
+        # propagate key LLM token ids to the top-level config (HF convention)
+        kwargs.setdefault("pad_token_id", self.text_config.pad_token_id)
+        kwargs.setdefault("bos_token_id", self.text_config.bos_token_id)
+        kwargs.setdefault("eos_token_id", self.text_config.eos_token_id)
+
+        super().__init__(**kwargs)
+
+
 
 
 class ApertusMLP(NemotronMLP):
@@ -257,6 +318,40 @@ class ApertusForCausalLM(LlamaForCausalLM):
 
 class ApertusForTokenClassification(LlamaForTokenClassification):
     pass
+
+
+class ApertusForConditionalGeneration(ApertusPreTrainedModel, GenerationMixin):
+    config_class = ApertusVLMConfig
+
+
+    def __init__(self, config: ApertusVLMConfig):
+        super().__init__(config)
+
+        # ── sub-modules ────────────────────────────────────────────────────
+        self.vision_model = SiglipVisionModel(config.vision_config)
+
+        # MLP projector: vision hidden dim → LLM hidden dim
+        self.multi_modal_projector = nn.Sequential(
+            nn.Linear(
+                config.vision_config.hidden_size,
+                config.text_config.hidden_size,
+            ),
+            nn.GELU(),
+            nn.Linear(
+                config.text_config.hidden_size,
+                config.text_config.hidden_size,
+            ),
+        )
+
+        # reuse the *existing* causal LLM (your dense model stays untouched)
+        self.language_model = ApertusModel(config.text_config)
+
+        self.post_init()   # handles weight init + tied-weights bookkeeping
+
+
+
+
+
 
 
 __all__ = [
